@@ -15,10 +15,13 @@ import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeModifier;
+import org.bukkit.block.Block;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.ArmorStand;
+import org.bukkit.entity.BlockDisplay;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
@@ -28,8 +31,10 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityToggleGlideEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.EquipmentSlotGroup;
 import org.bukkit.inventory.ItemFlag;
@@ -44,9 +49,12 @@ import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.util.EulerAngle;
 import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Transformation;
 import org.bukkit.util.Vector;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.joml.AxisAngle4f;
+import org.joml.Vector3f;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -65,9 +73,13 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
     private static final double THROW_DAMAGE = 18.0;
     private static final double STORM_WRATH_DAMAGE = 20.0;
     private static final double STORM_WRATH_RADIUS = 7.0;
+    private static final double FENCE_STRIKE_DAMAGE = 12.0;
+    private static final double FENCE_TARGET_RADIUS = 18.0;
+
     private static final long THROW_COOLDOWN_MS = 1200L;
-    private static final long FLIGHT_COOLDOWN_MS = 700L;
+    private static final long FLIGHT_COOLDOWN_MS = 800L;
     private static final long STORM_COOLDOWN_MS = 2500L;
+    private static final long FENCE_COOLDOWN_MS = 4000L;
 
     private NamespacedKey hammerKey;
     private NamespacedKey attackDamageKey;
@@ -76,8 +88,11 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
     private final Map<UUID, Long> throwCooldowns = new HashMap<>();
     private final Map<UUID, Long> flightCooldowns = new HashMap<>();
     private final Map<UUID, Long> stormCooldowns = new HashMap<>();
+    private final Map<UUID, Long> fenceCooldowns = new HashMap<>();
     private final Set<UUID> activeThrowers = new HashSet<>();
+    private final Set<UUID> glidingFlyers = new HashSet<>();
     private final List<ActiveThrownHammer> thrownHammers = new ArrayList<>();
+    private final List<BlockDisplay> activeBlockDisplays = new ArrayList<>();
     private final List<BukkitTask> activeTasks = new ArrayList<>();
 
     @Override
@@ -95,7 +110,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         }
 
         startPassiveEffectsTask();
-        getLogger().info("BoskiMlot został uruchomiony! Mjolnir czeka na godnego.");
+        getLogger().info("BoskiMlot uruchomiony!");
     }
 
     @Override
@@ -113,8 +128,22 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
             hammer.cleanupAndReturn();
             it.remove();
         }
+
+        for (BlockDisplay bd : activeBlockDisplays) {
+            if (bd != null && bd.isValid()) {
+                bd.remove();
+            }
+        }
+        activeBlockDisplays.clear();
+
+        for (UUID flyerId : glidingFlyers) {
+            Player p = getServer().getPlayer(flyerId);
+            if (p != null && p.isOnline()) {
+                p.setGliding(false);
+            }
+        }
+        glidingFlyers.clear();
         activeThrowers.clear();
-        getLogger().info("BoskiMlot został wyłączony — wszystkie aktywne młoty zostały bezpiecznie posprzątane.");
     }
 
     public ItemStack createBoskiMlot() {
@@ -140,10 +169,13 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                 Component.text("Zdolności:", NamedTextColor.GOLD)
                         .decoration(TextDecoration.ITALIC, false),
                 Component.text("• Prawy klik: ", NamedTextColor.YELLOW)
-                        .append(Component.text("Rzut młotem z powrotem i piorunami", NamedTextColor.WHITE))
+                        .append(Component.text("Homing rzut z powrotem i piorunami", NamedTextColor.WHITE))
                         .decoration(TextDecoration.ITALIC, false),
                 Component.text("• Shift + Prawy klik: ", NamedTextColor.YELLOW)
-                        .append(Component.text("Lot z błyskawicami", NamedTextColor.WHITE))
+                        .append(Component.text("Lot w górę + sterowanie myszką (pozycja lotu)", NamedTextColor.WHITE))
+                        .decoration(TextDecoration.ITALIC, false),
+                Component.text("• Klawisz F (zmiana ręki): ", NamedTextColor.YELLOW)
+                        .append(Component.text("Wirujące płoty w górę -> atak w cel", NamedTextColor.WHITE))
                         .decoration(TextDecoration.ITALIC, false),
                 Component.text("• Shift + Lewy klik: ", NamedTextColor.YELLOW)
                         .append(Component.text("Gniew Burzy (promień 7 kratek)", NamedTextColor.WHITE))
@@ -153,6 +185,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         meta.displayName(displayName);
         meta.lore(lore);
         meta.setUnbreakable(true);
+        meta.setEnchantmentGlintOverride(true);
 
         meta.addItemFlags(
                 ItemFlag.HIDE_UNBREAKABLE,
@@ -217,6 +250,16 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                         player.addPotionEffect(new PotionEffect(PotionEffectType.RESISTANCE, 60, 0, true, false, true));
                         player.addPotionEffect(new PotionEffect(PotionEffectType.FIRE_RESISTANCE, 60, 0, true, false, true));
                         player.setFallDistance(0f);
+                        player.getWorld().spawnParticle(
+                                Particle.DUST,
+                                player.getLocation().add(0, 1.0, 0),
+                                4,
+                                0.35,
+                                0.35,
+                                0.35,
+                                0.01,
+                                new Particle.DustOptions(Color.fromRGB(50, 200, 255), 1.1f)
+                        );
                     }
                 }
             }
@@ -229,9 +272,21 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         if (!(event.getEntity() instanceof Player player)) {
             return;
         }
-        if (event.getCause() == EntityDamageEvent.DamageCause.FALL && holdsBoskiMlot(player)) {
+        if (event.getCause() == EntityDamageEvent.DamageCause.FALL
+                && (holdsBoskiMlot(player) || glidingFlyers.contains(player.getUniqueId()))) {
             event.setCancelled(true);
             player.setFallDistance(0f);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onGlideToggle(EntityToggleGlideEvent event) {
+        if (!(event.getEntity() instanceof Player player)) {
+            return;
+        }
+        if (glidingFlyers.contains(player.getUniqueId()) && !event.isGliding()) {
+            event.setCancelled(true);
+            player.setGliding(true);
         }
     }
 
@@ -251,8 +306,9 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
 
         world.strikeLightningEffect(target.getLocation());
         spawnBlueLightningBurst(world, hitLoc, 1.6, 45);
+        spawnPoppingBlocks(target.getLocation(), 7);
         world.playSound(hitLoc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.2f, 1.15f);
-        world.playSound(hitLoc, Sound.ENTITY_GENERIC_EXPLODE, 0.7f, 1.35f);
+        world.playSound(hitLoc, Sound.ENTITY_GENERIC_EXPLODE, 0.75f, 1.35f);
 
         Vector knockDir = target.getLocation().toVector()
                 .subtract(player.getLocation().toVector())
@@ -285,7 +341,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         if (isRightClick) {
             event.setCancelled(true);
             if (player.isSneaking()) {
-                triggerThorFlight(player);
+                triggerMouseGuidedFlight(player);
             } else {
                 triggerThrowHammer(player, event.getHand(), usedItem);
             }
@@ -294,24 +350,35 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         }
     }
 
-    private void triggerThorFlight(Player player) {
+    @EventHandler
+    public void onSwapHandItems(PlayerSwapHandItemsEvent event) {
+        Player player = event.getPlayer();
+        if (isBoskiMlot(event.getMainHandItem()) || isBoskiMlot(event.getOffHandItem())) {
+            event.setCancelled(true);
+            triggerOrbitingFencesAttack(player);
+        }
+    }
+
+    private void triggerMouseGuidedFlight(Player player) {
+        UUID uuid = player.getUniqueId();
         long now = System.currentTimeMillis();
-        long last = flightCooldowns.getOrDefault(player.getUniqueId(), 0L);
+        long last = flightCooldowns.getOrDefault(uuid, 0L);
         if (now - last < FLIGHT_COOLDOWN_MS) {
             return;
         }
-        flightCooldowns.put(player.getUniqueId(), now);
-
-        Vector look = player.getLocation().getDirection().normalize();
-        Vector launch = look.multiply(1.55);
-        launch.setY(Math.max(launch.getY() + 0.52, 0.78));
+        flightCooldowns.put(uuid, now);
 
         player.setFallDistance(0f);
-        player.setVelocity(launch);
+        player.setGliding(true);
+        glidingFlyers.add(uuid);
+
+        Vector upwardBoost = player.getLocation().getDirection().normalize().multiply(0.85);
+        upwardBoost.setY(Math.max(upwardBoost.getY() + 0.55, 0.95));
+        player.setVelocity(upwardBoost);
 
         World world = player.getWorld();
         world.playSound(player.getLocation(), Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 1.0f, 1.3f);
-        world.playSound(player.getLocation(), Sound.ITEM_TRIDENT_RIPTIDE_3, 1.2f, 1.0f);
+        world.playSound(player.getLocation(), Sound.ITEM_TRIDENT_RIPTIDE_3, 1.25f, 1.05f);
 
         BukkitTask flightTask = new BukkitRunnable() {
             int ticks = 0;
@@ -319,26 +386,290 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
             @Override
             public void run() {
                 ticks++;
-                if (!player.isOnline() || player.isDead() || ticks > 22) {
+                if (!player.isOnline() || player.isDead() || ticks > 70) {
+                    glidingFlyers.remove(uuid);
+                    if (player.isOnline()) {
+                        player.setGliding(false);
+                        player.setFallDistance(0f);
+                    }
                     activeTasks.remove(this);
                     cancel();
                     return;
                 }
 
                 player.setFallDistance(0f);
-                Location loc = player.getLocation().add(0, 0.9, 0);
+                if (!player.isGliding()) {
+                    player.setGliding(true);
+                }
+
+                Vector look = player.getLocation().getDirection().normalize();
+                double speed = (ticks <= 12) ? 1.15 : 0.92;
+                Vector desired = look.multiply(speed);
+                if (ticks <= 10) {
+                    desired.setY(Math.max(desired.getY(), 0.52));
+                } else {
+                    desired.setY(desired.getY() * 0.95 + 0.04);
+                }
+
+                Vector currentVel = player.getVelocity();
+                Vector blended = currentVel.multiply(0.45).add(desired.multiply(0.55));
+                player.setVelocity(blended);
+
+                Location loc = player.getLocation().add(0, 0.8, 0);
                 World w = player.getWorld();
+                spawnBlueRing(w, loc, 1.1, 18);
+                w.spawnParticle(Particle.ELECTRIC_SPARK, loc, 10, 0.35, 0.35, 0.35, 0.06);
 
-                spawnBlueRing(w, loc, 1.15, 22);
-                w.spawnParticle(Particle.ELECTRIC_SPARK, loc, 14, 0.45, 0.45, 0.45, 0.08);
-                w.spawnParticle(Particle.SOUL_FIRE_FLAME, loc, 8, 0.35, 0.35, 0.35, 0.04);
-
-                if (ticks % 6 == 0) {
-                    w.playSound(loc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 0.55f, 1.45f);
+                if (ticks % 10 == 0) {
+                    w.playSound(loc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 0.45f, 1.45f);
                 }
             }
         }.runTaskTimer(this, 1L, 1L);
         activeTasks.add(flightTask);
+    }
+
+    private void triggerOrbitingFencesAttack(Player owner) {
+        UUID ownerId = owner.getUniqueId();
+        long now = System.currentTimeMillis();
+        long last = fenceCooldowns.getOrDefault(ownerId, 0L);
+        if (now - last < FENCE_COOLDOWN_MS) {
+            return;
+        }
+        fenceCooldowns.put(ownerId, now);
+
+        LivingEntity target = findNearestTarget(owner, FENCE_TARGET_RADIUS);
+        if (target == null) {
+            owner.sendActionBar(Component.text("Brak celu w pobliżu dla płotów!", NamedTextColor.AQUA));
+            return;
+        }
+
+        World world = owner.getWorld();
+        int fenceCount = 6;
+        List<BlockDisplay> fences = new ArrayList<>();
+
+        for (int i = 0; i < fenceCount; i++) {
+            double angle = (2.0 * Math.PI * i) / fenceCount;
+            Location spawnLoc = owner.getLocation().add(Math.cos(angle) * 2.0, 0.6, Math.sin(angle) * 2.0);
+            BlockDisplay bd = world.spawn(spawnLoc, BlockDisplay.class, display -> {
+                display.setBlock(Material.OAK_FENCE.createBlockData());
+                display.setInterpolationDuration(2);
+                display.setInterpolationDelay(0);
+                display.setTransformation(new Transformation(
+                        new Vector3f(-0.25f, -0.25f, -0.25f),
+                        new AxisAngle4f(0f, 0f, 1f, 0f),
+                        new Vector3f(0.75f, 0.75f, 0.75f),
+                        new AxisAngle4f(0f, 0f, 1f, 0f)
+                ));
+            });
+            fences.add(bd);
+            activeBlockDisplays.add(bd);
+        }
+
+        world.playSound(owner.getLocation(), Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 1.2f, 1.2f);
+
+        BukkitTask fenceTask = new BukkitRunnable() {
+            int ticks = 0;
+
+            @Override
+            public void run() {
+                ticks++;
+                if (!owner.isOnline() || owner.isDead() || fences.isEmpty() || ticks > 70) {
+                    cleanupFences(fences);
+                    activeTasks.remove(this);
+                    cancel();
+                    return;
+                }
+
+                if (ticks <= 24) {
+                    double heightOffset = 0.6 + (ticks * 0.14);
+                    double radius = 2.0;
+                    for (int i = 0; i < fences.size(); i++) {
+                        BlockDisplay bd = fences.get(i);
+                        if (!bd.isValid()) {
+                            continue;
+                        }
+                        double angle = (2.0 * Math.PI * i) / fences.size() + (ticks * 0.28);
+                        Location nextLoc = owner.getLocation().add(
+                                Math.cos(angle) * radius,
+                                heightOffset,
+                                Math.sin(angle) * radius
+                        );
+                        bd.teleport(nextLoc);
+                        bd.setTransformation(new Transformation(
+                                new Vector3f(-0.25f, -0.25f, -0.25f),
+                                new AxisAngle4f(ticks * 0.35f, 0f, 1f, 0f),
+                                new Vector3f(0.75f, 0.75f, 0.75f),
+                                new AxisAngle4f(0f, 0f, 1f, 0f)
+                        ));
+                        world.spawnParticle(Particle.ELECTRIC_SPARK, nextLoc, 2, 0.1, 0.1, 0.1, 0.02);
+                    }
+                    return;
+                }
+
+                LivingEntity currentTarget = (target.isValid() && !target.isDead())
+                        ? target
+                        : findNearestTarget(owner, FENCE_TARGET_RADIUS);
+
+                if (currentTarget == null || !currentTarget.isValid() || currentTarget.isDead()) {
+                    cleanupFences(fences);
+                    activeTasks.remove(this);
+                    cancel();
+                    return;
+                }
+
+                Location aimLoc = currentTarget.getLocation().add(0, 1.0, 0);
+                boolean anyReached = false;
+
+                Iterator<BlockDisplay> iter = fences.iterator();
+                while (iter.hasNext()) {
+                    BlockDisplay bd = iter.next();
+                    if (!bd.isValid()) {
+                        iter.remove();
+                        continue;
+                    }
+                    Vector toTarget = aimLoc.toVector().subtract(bd.getLocation().toVector());
+                    double dist = toTarget.length();
+                    if (dist <= 1.25) {
+                        anyReached = true;
+                        bd.remove();
+                        activeBlockDisplays.remove(bd);
+                        iter.remove();
+                    } else {
+                        Vector step = toTarget.normalize().multiply(1.45);
+                        bd.teleport(bd.getLocation().add(step));
+                        bd.setTransformation(new Transformation(
+                                new Vector3f(-0.25f, -0.25f, -0.25f),
+                                new AxisAngle4f(ticks * 0.65f, 1f, 1f, 0f),
+                                new Vector3f(0.75f, 0.75f, 0.75f),
+                                new AxisAngle4f(0f, 0f, 1f, 0f)
+                        ));
+                        world.spawnParticle(
+                                Particle.DUST,
+                                bd.getLocation(),
+                                3,
+                                0.12,
+                                0.12,
+                                0.12,
+                                0.01,
+                                new Particle.DustOptions(Color.fromRGB(60, 210, 255), 1.2f)
+                        );
+                    }
+                }
+
+                if (anyReached) {
+                    Location impactLoc = currentTarget.getLocation();
+                    world.strikeLightningEffect(impactLoc);
+                    currentTarget.damage(FENCE_STRIKE_DAMAGE, owner);
+                    spawnBlueLightningBurst(world, impactLoc.clone().add(0, 1.0, 0), 1.6, 40);
+                    spawnPoppingBlocks(impactLoc, 8);
+                    world.playSound(impactLoc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.2f, 1.15f);
+                }
+
+                if (fences.isEmpty()) {
+                    activeTasks.remove(this);
+                    cancel();
+                }
+            }
+        }.runTaskTimer(this, 1L, 1L);
+        activeTasks.add(fenceTask);
+    }
+
+    private void cleanupFences(List<BlockDisplay> fences) {
+        for (BlockDisplay bd : fences) {
+            if (bd != null && bd.isValid()) {
+                bd.remove();
+            }
+            activeBlockDisplays.remove(bd);
+        }
+        fences.clear();
+    }
+
+    @Nullable
+    private LivingEntity findNearestTarget(Player owner, double maxRadius) {
+        Location origin = owner.getLocation();
+        double maxSq = maxRadius * maxRadius;
+        LivingEntity best = null;
+        double bestDistSq = Double.MAX_VALUE;
+
+        for (Entity entity : owner.getWorld().getNearbyEntities(origin, maxRadius, maxRadius, maxRadius)) {
+            if (!(entity instanceof LivingEntity living)) {
+                continue;
+            }
+            if (entity.getUniqueId().equals(owner.getUniqueId())) {
+                continue;
+            }
+            if (!living.isValid() || living.isDead()) {
+                continue;
+            }
+            double dSq = entity.getLocation().distanceSquared(origin);
+            if (dSq <= maxSq && dSq < bestDistSq) {
+                bestDistSq = dSq;
+                best = living;
+            }
+        }
+        return best;
+    }
+
+    private void spawnPoppingBlocks(Location center, int count) {
+        World world = center.getWorld();
+        if (world == null) {
+            return;
+        }
+
+        Block below = center.clone().add(0, -0.5, 0).getBlock();
+        BlockData rawData = below.getType().isAir() ? Material.STONE.createBlockData() : below.getBlockData();
+        if (rawData.getMaterial() == Material.BEDROCK || rawData.getMaterial() == Material.BARRIER) {
+            rawData = Material.COBBLESTONE.createBlockData();
+        }
+        final BlockData blockData = rawData;
+
+        for (int i = 0; i < count; i++) {
+            double angle = (2.0 * Math.PI * i) / count;
+            double spread = 0.6 + (i % 3) * 0.35;
+            Location start = center.clone().add(Math.cos(angle) * spread, 0.1, Math.sin(angle) * spread);
+
+            BlockDisplay display = world.spawn(start, BlockDisplay.class, bd -> {
+                bd.setBlock(blockData);
+                bd.setInterpolationDuration(2);
+                bd.setInterpolationDelay(0);
+                bd.setTransformation(new Transformation(
+                        new Vector3f(-0.2f, -0.2f, -0.2f),
+                        new AxisAngle4f(0f, 0f, 1f, 0f),
+                        new Vector3f(0.42f, 0.42f, 0.42f),
+                        new AxisAngle4f(0f, 0f, 1f, 0f)
+                ));
+            });
+            activeBlockDisplays.add(display);
+
+            Vector vel = new Vector(Math.cos(angle) * 0.24, 0.55 + (i % 3) * 0.14, Math.sin(angle) * 0.24);
+            BukkitTask popTask = new BukkitRunnable() {
+                int t = 0;
+                Vector v = vel.clone();
+
+                @Override
+                public void run() {
+                    t++;
+                    if (!display.isValid() || t > 14) {
+                        if (display.isValid()) {
+                            display.remove();
+                        }
+                        activeBlockDisplays.remove(display);
+                        activeTasks.remove(this);
+                        cancel();
+                        return;
+                    }
+                    v.setY(v.getY() - 0.085);
+                    display.teleport(display.getLocation().add(v));
+                    display.setTransformation(new Transformation(
+                            new Vector3f(-0.2f, -0.2f, -0.2f),
+                            new AxisAngle4f(t * 0.45f, 1f, 0.5f, 1f),
+                            new Vector3f(0.42f, 0.42f, 0.42f),
+                            new AxisAngle4f(0f, 0f, 1f, 0f)
+                    ));
+                }
+            }.runTaskTimer(this, 1L, 1L);
+            activeTasks.add(popTask);
+        }
     }
 
     private void triggerThrowHammer(Player player, @Nullable EquipmentSlot hand, ItemStack originalStack) {
@@ -405,6 +736,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
 
         world.playSound(center, Sound.ENTITY_LIGHTNING_BOLT_THUNDER, 1.6f, 0.85f);
         world.playSound(center, Sound.ENTITY_GENERIC_EXPLODE, 1.1f, 1.1f);
+        spawnPoppingBlocks(center, 10);
 
         for (double r = 1.5; r <= STORM_WRATH_RADIUS; r += 1.75) {
             spawnBlueRing(world, center.clone().add(0, 0.4, 0), r, (int) (r * 14));
@@ -417,9 +749,6 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                 continue;
             }
             if (entity.getUniqueId().equals(player.getUniqueId())) {
-                continue;
-            }
-            if (entity instanceof Player) {
                 continue;
             }
             if (entity.getLocation().distanceSquared(center) <= STORM_WRATH_RADIUS * STORM_WRATH_RADIUS) {
@@ -450,6 +779,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                         victim.setVelocity(push.normalize().multiply(1.2));
                     }
                     spawnBlueLightningBurst(victim.getWorld(), vLoc.clone().add(0, 1.0, 0), 1.3, 30);
+                    spawnPoppingBlocks(vLoc, 5);
                     victim.getWorld().playSound(vLoc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.0f, 1.25f);
                 }
             }.runTaskLater(this, delayTicks);
@@ -532,6 +862,8 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
         throwCooldowns.remove(uuid);
         flightCooldowns.remove(uuid);
         stormCooldowns.remove(uuid);
+        fenceCooldowns.remove(uuid);
+        glidingFlyers.remove(uuid);
 
         Iterator<ActiveThrownHammer> it = thrownHammers.iterator();
         while (it.hasNext()) {
@@ -663,30 +995,32 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
             }
 
             if (!returning) {
-                double speed = 1.25;
-                Vector step = flightDirection.clone().multiply(speed);
+                LivingEntity homingTarget = findNearestTarget(owner, 18.0);
+                Vector dir;
+                if (homingTarget != null) {
+                    Location targetAim = homingTarget.getLocation().add(0, 1.0, 0);
+                    Vector toTarget = targetAim.toVector().subtract(current.toVector());
+                    if (toTarget.lengthSquared() > 0.0001) {
+                        dir = flightDirection.clone().multiply(0.35).add(toTarget.normalize().multiply(0.65)).normalize();
+                    } else {
+                        dir = flightDirection.clone();
+                    }
+                } else {
+                    dir = flightDirection.clone();
+                }
+
+                double speed = 1.3;
+                Vector step = dir.clone().multiply(speed);
                 RayTraceResult blockHit = world.rayTraceBlocks(
                         current,
-                        flightDirection,
+                        dir,
                         speed + 0.35,
                         FluidCollisionMode.NEVER,
                         true
                 );
 
-                if (blockHit != null && blockHit.getHitPosition() != null) {
-                    Location hitPos = blockHit.getHitPosition().toLocation(world);
-                    world.strikeLightningEffect(hitPos);
-                    spawnBlueLightningBurst(world, hitPos, 1.5, 35);
-                    world.playSound(hitPos, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.1f, 1.2f);
-                    returning = true;
-                } else {
-                    stand.teleport(current.add(step));
-                    if (ticks >= 16) {
-                        returning = true;
-                    }
-                }
-
-                for (Entity entity : world.getNearbyEntities(stand.getLocation(), 1.45, 1.45, 1.45)) {
+                boolean hitEntity = false;
+                for (Entity entity : world.getNearbyEntities(stand.getLocation().clone().add(step), 1.65, 1.65, 1.65)) {
                     if (!(entity instanceof LivingEntity living)) {
                         continue;
                     }
@@ -694,11 +1028,29 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                         continue;
                     }
                     if (hitInOutbound.add(entity.getUniqueId())) {
+                        hitEntity = true;
                         Location eLoc = entity.getLocation();
                         world.strikeLightningEffect(eLoc);
                         living.damage(THROW_DAMAGE, owner);
-                        spawnBlueLightningBurst(world, eLoc.clone().add(0, 1.0, 0), 1.4, 35);
-                        world.playSound(eLoc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.15f, 1.25f);
+                        spawnBlueLightningBurst(world, eLoc.clone().add(0, 1.0, 0), 1.5, 40);
+                        spawnPoppingBlocks(eLoc, 7);
+                        world.playSound(eLoc, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.2f, 1.25f);
+                    }
+                }
+
+                if (hitEntity) {
+                    returning = true;
+                } else if (blockHit != null && blockHit.getHitPosition() != null && homingTarget == null) {
+                    Location hitPos = blockHit.getHitPosition().toLocation(world);
+                    world.strikeLightningEffect(hitPos);
+                    spawnBlueLightningBurst(world, hitPos, 1.5, 35);
+                    spawnPoppingBlocks(hitPos, 6);
+                    world.playSound(hitPos, Sound.ENTITY_LIGHTNING_BOLT_IMPACT, 1.1f, 1.2f);
+                    returning = true;
+                } else {
+                    stand.teleport(current.add(step));
+                    if (ticks >= 24) {
+                        returning = true;
                     }
                 }
             } else {
@@ -711,7 +1063,7 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
                     return;
                 }
 
-                Vector move = toOwner.normalize().multiply(1.45);
+                Vector move = toOwner.normalize().multiply(1.5);
                 stand.teleport(stand.getLocation().add(move));
             }
 
