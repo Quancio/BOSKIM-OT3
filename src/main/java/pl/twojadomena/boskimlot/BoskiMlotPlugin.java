@@ -547,7 +547,9 @@ public final class BoskiMlotPlugin extends JavaPlugin implements Listener, TabCo
 
                 Location loc = player.getLocation().add(0, 0.8, 0);
                 World w = player.getWorld();
-                Location hammerHandLoc = player.getLocation().add(look.clone().multiply(0.65).add(0, 1.35, 0));
+                Location hammerHandLoc = player.getLocation().add(
+                        look.clone().multiply(0.65).add(new Vector(0, 1.35, 0))
+                );
 
                 w.spawnParticle(
                         Particle.DUST,
