@@ -3,12 +3,12 @@ version: '${project.version}'
 main: pl.twojadomena.boskimlot.BoskiMlotPlugin
 api-version: '26.2'
 author: BoskiMlotDev
-description: Customowy przedmiot BOSKI MŁOT z efektami pasywnymi, lotem, rzutem z powrotem i Gniewem Burzy.
+description: Boski Młot v2.0 (ItemDisplay 3D, Łańcuchowe Pioruny, Grawitacyjny Wir Burzy, Lot Thora).
 
 commands:
   boskimlot:
-    description: Daje graczowi przedmiot BOSKI MŁOT.
-    usage: /boskimlot [gracz]
+    description: Daje graczowi przedmiot BOSKI MŁOT lub ładuje moc burzy (/boskimlot moc).
+    usage: /boskimlot [gracz|moc]
     permission: boskimlot.use
     permission-message: <red>Nie masz uprawnień do użycia tej komendy!
 
